@@ -48,12 +48,40 @@ const COLORS = [
 
 const SHAPES = ["Circle", "Square", "Triangle", "Star", "Heart", "Rectangle"];
 
+const MATCH_EMOJIS = ["🐶", "🐱", "🐵", "🦁", "🐸", "🐼"];
+
+const OPPOSITES = [
+  { word: "Big", opposite: "Small", emoji: "🐘", oppEmoji: "🐭" },
+  { word: "Hot", opposite: "Cold", emoji: "🔥", oppEmoji: "❄️" },
+  { word: "Happy", opposite: "Sad", emoji: "😄", oppEmoji: "😢" },
+  { word: "Up", opposite: "Down", emoji: "⬆️", oppEmoji: "⬇️" },
+  { word: "Fast", opposite: "Slow", emoji: "🐆", oppEmoji: "🐢" },
+  { word: "Day", opposite: "Night", emoji: "☀️", oppEmoji: "🌙" },
+  { word: "Full", opposite: "Empty", emoji: "🥤", oppEmoji: "🫙" },
+  { word: "Open", opposite: "Closed", emoji: "🚪", oppEmoji: "🔒" },
+];
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
 
-function speak(text, opts = {}) {
+async function speak(text, opts = {}) {
   try {
+    // Native app (Capacitor on Android/iOS): the WebView does NOT implement
+    // the Web Speech API, so route through the native Text-to-Speech plugin.
+    if (typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.()) {
+      const { TextToSpeech } = await import("@capacitor-community/text-to-speech");
+      await TextToSpeech.speak({
+        text,
+        lang: "en-US",
+        rate: opts.rate ?? 0.85,
+        pitch: opts.pitch ?? 1.15,
+        volume: 1.0,
+        category: "ambient",
+      });
+      return;
+    }
+    // Regular browser (dev server, preview, plain website): Web Speech API.
     if (!window.speechSynthesis) return;
     window.speechSynthesis.cancel();
     const utter = new SpeechSynthesisUtterance(text);
@@ -250,6 +278,9 @@ function HomeScreen({ stars, onSelect }) {
     { id: "numbers", label: "Count Garden", sub: "Numbers 1–10", accent: "#4CAF7D", emoji: "🌻" },
     { id: "colors", label: "Color Splash", sub: "Name the colors", accent: "#8C6FE6", emoji: "🎨" },
     { id: "shapes", label: "Shape Safari", sub: "Spot the shapes", accent: "#FF9F45", emoji: "🔺" },
+    { id: "trace", label: "Trace & Write", sub: "Letters & numbers", accent: "#FF8FB1", emoji: "✍️" },
+    { id: "match", label: "Memory Match", sub: "Find the pairs", accent: "#35B7C4", emoji: "🃏" },
+    { id: "opposites", label: "Opposites", sub: "Words that differ", accent: "#7C9CFF", emoji: "🔄" },
   ];
   return (
     <div className="home-wrap">
@@ -650,6 +681,352 @@ function ShapeZone({ stars, addStar, onHome }) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Trace & Write — canvas letter/number tracing                        */
+/* ------------------------------------------------------------------ */
+
+function TraceZone({ stars, addStar, onHome }) {
+  const [mode, setMode] = useState("letters");
+  const items =
+    mode === "letters"
+      ? ALPHABET.map((a) => a.letter)
+      : ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10"];
+  const [index, setIndex] = useState(0);
+  const canvasRef = useRef(null);
+  const drawingRef = useRef(false);
+  const [mood, setMood] = useState("thinking");
+  const [confetti, setConfetti] = useState(false);
+
+  const drawGuide = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#E3DFF5";
+    ctx.font = "bold 190px Fredoka, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(items[index], canvas.width / 2, canvas.height / 2 + 14);
+  }, [items, index]);
+
+  useEffect(() => {
+    drawGuide();
+    // eslint-disable-next-line
+  }, [index, mode]);
+
+  function getPos(e) {
+    const canvas = canvasRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / rect.width;
+    const scaleY = canvas.height / rect.height;
+    return { x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY };
+  }
+
+  function startDraw(e) {
+    e.preventDefault();
+    drawingRef.current = true;
+    const ctx = canvasRef.current.getContext("2d");
+    const { x, y } = getPos(e);
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+  }
+  function moveDraw(e) {
+    if (!drawingRef.current) return;
+    e.preventDefault();
+    const ctx = canvasRef.current.getContext("2d");
+    const { x, y } = getPos(e);
+    ctx.strokeStyle = "#FF6FA5";
+    ctx.lineWidth = 14;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.lineTo(x, y);
+    ctx.stroke();
+  }
+  function endDraw() {
+    drawingRef.current = false;
+  }
+
+  function handleDone() {
+    setMood("excited");
+    setConfetti(true);
+    addStar();
+    speak(`Great tracing! ${items[index]}!`);
+    setTimeout(() => {
+      setConfetti(false);
+      setMood("thinking");
+      setIndex((i) => (i + 1) % items.length);
+    }, 1200);
+  }
+
+  function handleNext() {
+    setIndex((i) => (i + 1) % items.length);
+  }
+  function handlePrev() {
+    setIndex((i) => (i - 1 + items.length) % items.length);
+  }
+
+  return (
+    <div className="screen">
+      <TopBar title="Trace & Write" accent="#FF8FB1" stars={stars} onHome={onHome} />
+      <div className="mode-toggle">
+        <button
+          className={`toggle-btn ${mode === "letters" ? "active" : ""}`}
+          style={{ "--accent": "#FF8FB1" }}
+          onClick={() => {
+            setMode("letters");
+            setIndex(0);
+          }}
+        >
+          ABC
+        </button>
+        <button
+          className={`toggle-btn ${mode === "numbers" ? "active" : ""}`}
+          style={{ "--accent": "#FF8FB1" }}
+          onClick={() => {
+            setMode("numbers");
+            setIndex(0);
+          }}
+        >
+          123
+        </button>
+      </div>
+      <div className="trace-wrap">
+        <Confetti show={confetti} />
+        <button
+          className="hear-btn"
+          style={{ "--accent": "#FF8FB1" }}
+          onClick={() => speak(items[index])}
+        >
+          <Volume2 size={20} /> Say it: {items[index]}
+        </button>
+        <canvas
+          ref={canvasRef}
+          width={280}
+          height={280}
+          className="trace-canvas"
+          onPointerDown={startDraw}
+          onPointerMove={moveDraw}
+          onPointerUp={endDraw}
+          onPointerLeave={endDraw}
+        />
+        <div className="trace-controls">
+          <button className="round-btn" onClick={handlePrev} aria-label="Previous letter">
+            <ArrowLeft size={20} />
+          </button>
+          <button className="round-btn" onClick={drawGuide} aria-label="Clear drawing">
+            <RotateCcw size={20} />
+          </button>
+          <button className="done-btn" onClick={handleDone}>
+            I'm done! ✓
+          </button>
+          <button className="round-btn" onClick={handleNext} aria-label="Next letter">
+            <ArrowLeft size={20} style={{ transform: "rotate(180deg)" }} />
+          </button>
+        </div>
+        <div className="mascot-row">
+          <Mascot mood={mood} size={72} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Memory Match — flip-card pairs game                                 */
+/* ------------------------------------------------------------------ */
+
+function shuffleCards() {
+  return shuffle(
+    [...MATCH_EMOJIS, ...MATCH_EMOJIS].map((emoji, i) => ({
+      id: `${emoji}-${i}`,
+      emoji,
+      flipped: false,
+      matched: false,
+    }))
+  );
+}
+
+function MatchZone({ stars, addStar, onHome }) {
+  const [cards, setCards] = useState(() => shuffleCards());
+  const [selected, setSelected] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [mood, setMood] = useState("happy");
+  const [confetti, setConfetti] = useState(false);
+
+  const allMatched = cards.every((c) => c.matched);
+
+  useEffect(() => {
+    if (allMatched) {
+      setConfetti(true);
+      setMood("excited");
+      speak("You found them all! Amazing!");
+      const t = setTimeout(() => setConfetti(false), 1600);
+      return () => clearTimeout(t);
+    }
+    // eslint-disable-next-line
+  }, [allMatched]);
+
+  function handleFlip(idx) {
+    if (busy || selected.length === 2) return;
+    if (cards[idx].flipped || cards[idx].matched) return;
+    const newCards = cards.map((c, i) => (i === idx ? { ...c, flipped: true } : c));
+    const newSelected = [...selected, idx];
+    setCards(newCards);
+    setSelected(newSelected);
+    if (newSelected.length === 2) {
+      setBusy(true);
+      const [i1, i2] = newSelected;
+      if (newCards[i1].emoji === newCards[i2].emoji) {
+        setMood("excited");
+        addStar();
+        speak("Match!");
+        setTimeout(() => {
+          setCards((cs) => cs.map((c, i) => (i === i1 || i === i2 ? { ...c, matched: true } : c)));
+          setSelected([]);
+          setBusy(false);
+          setMood("happy");
+        }, 500);
+      } else {
+        setMood("thinking");
+        setTimeout(() => {
+          setCards((cs) => cs.map((c, i) => (i === i1 || i === i2 ? { ...c, flipped: false } : c)));
+          setSelected([]);
+          setBusy(false);
+        }, 800);
+      }
+    }
+  }
+
+  function handleReset() {
+    setCards(shuffleCards());
+    setSelected([]);
+    setBusy(false);
+    setMood("happy");
+  }
+
+  return (
+    <div className="screen">
+      <TopBar title="Memory Match" accent="#35B7C4" stars={stars} onHome={onHome} />
+      <div className="quiz-wrap">
+        <Confetti show={confetti} />
+        <p className="quiz-instruction">Flip two cards to find a pair!</p>
+        <div className="match-grid">
+          {cards.map((c, idx) => (
+            <button
+              key={c.id}
+              className={`match-card ${c.flipped || c.matched ? "flipped" : ""} ${
+                c.matched ? "matched" : ""
+              }`}
+              onClick={() => handleFlip(idx)}
+            >
+              {c.flipped || c.matched ? c.emoji : "❓"}
+            </button>
+          ))}
+        </div>
+        {allMatched && (
+          <button
+            className="hear-btn"
+            style={{ "--accent": "#35B7C4", marginTop: "16px" }}
+            onClick={handleReset}
+          >
+            <RotateCcw size={18} /> Play Again
+          </button>
+        )}
+        <div className="mascot-row">
+          <Mascot mood={mood} size={72} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Opposites — vocabulary quiz                                         */
+/* ------------------------------------------------------------------ */
+
+function OppositesZone({ stars, addStar, onHome }) {
+  const [question, setQuestion] = useState(null);
+  const [feedback, setFeedback] = useState(null);
+  const [confetti, setConfetti] = useState(false);
+  const [mood, setMood] = useState("thinking");
+
+  const newQuestion = useCallback(() => {
+    const correct = OPPOSITES[Math.floor(Math.random() * OPPOSITES.length)];
+    const pool = OPPOSITES.map((o) => o.opposite);
+    const distractors = shuffle(pool.filter((p) => p !== correct.opposite)).slice(0, 2);
+    const options = shuffle([correct.opposite, ...distractors]);
+    setQuestion({ correct, options });
+    setFeedback(null);
+    setMood("thinking");
+    setTimeout(() => speak(`What is the opposite of ${correct.word}?`), 250);
+  }, []);
+
+  useEffect(() => {
+    newQuestion();
+  }, [newQuestion]);
+
+  if (!question) return null;
+
+  function handleAnswer(opt) {
+    if (feedback) return;
+    const isCorrect = opt === question.correct.opposite;
+    setFeedback(opt);
+    if (isCorrect) {
+      setMood("excited");
+      setConfetti(true);
+      addStar();
+      speak("That's right!");
+      setTimeout(() => {
+        setConfetti(false);
+        newQuestion();
+      }, 1400);
+    } else {
+      setMood("sad");
+      speak("Try again!");
+      setTimeout(() => setFeedback(null), 900);
+    }
+  }
+
+  return (
+    <div className="screen">
+      <TopBar title="Opposites" accent="#7C9CFF" stars={stars} onHome={onHome} />
+      <div className="quiz-wrap">
+        <Confetti show={confetti} />
+        <div className="quiz-prompt-card" style={{ "--accent": "#7C9CFF" }}>
+          <span className="quiz-emoji-big">{question.correct.emoji}</span>
+          <button
+            className="hear-btn"
+            style={{ "--accent": "#7C9CFF" }}
+            onClick={() => speak(`What is the opposite of ${question.correct.word}?`)}
+          >
+            <Volume2 size={20} /> Opposite of {question.correct.word}?
+          </button>
+        </div>
+        <div className="options-row">
+          {question.options.map((opt) => (
+            <button
+              key={opt}
+              className={`word-tile ${
+                feedback === opt
+                  ? opt === question.correct.opposite
+                    ? "correct"
+                    : "wrong"
+                  : ""
+              }`}
+              onClick={() => handleAnswer(opt)}
+            >
+              {opt}
+            </button>
+          ))}
+        </div>
+        <div className="mascot-row">
+          <Mascot mood={mood} size={72} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
 /* App root                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -884,6 +1261,68 @@ export default function App() {
         .mascot-row { margin-top: 22px; }
         .sunny-mascot { animation: float 3s ease-in-out infinite; }
 
+        /* ---- Trace & Write ---- */
+        .trace-wrap { display: flex; flex-direction: column; align-items: center; text-align: center; position: relative; }
+        .trace-canvas {
+          background: #fff;
+          border: 3px solid #FFD3E6;
+          border-radius: 24px;
+          touch-action: none;
+          cursor: crosshair;
+          margin-bottom: 14px;
+          max-width: 100%;
+        }
+        .trace-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; justify-content: center; }
+        .done-btn {
+          background: #FF8FB1;
+          color: #fff;
+          border: none;
+          font-family: 'Fredoka', sans-serif;
+          font-weight: 700;
+          font-size: 15px;
+          padding: 11px 20px;
+          border-radius: 999px;
+          cursor: pointer;
+        }
+
+        /* ---- Memory Match ---- */
+        .match-grid {
+          display: grid;
+          grid-template-columns: repeat(4, 1fr);
+          gap: 10px;
+          max-width: 340px;
+          margin: 0 auto 6px;
+        }
+        .match-card {
+          aspect-ratio: 1;
+          border-radius: 14px;
+          border: 3px solid #BEE7EC;
+          background: #EAFBFD;
+          font-size: 30px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+        }
+        .match-card.flipped { background: #fff; border-color: #35B7C4; }
+        .match-card.matched { background: #DFF6E6; border-color: #4CAF7D; opacity: 0.85; }
+
+        /* ---- Opposites word tiles ---- */
+        .word-tile {
+          min-width: 96px;
+          padding: 16px 18px;
+          border-radius: 18px;
+          border: 3px solid #E3DFF5;
+          background: #fff;
+          font-family: 'Fredoka', sans-serif;
+          font-size: 18px;
+          font-weight: 700;
+          color: var(--ink);
+          cursor: pointer;
+        }
+        .word-tile.correct { background: #DFF6E6; border-color: #4CAF7D; color: #2E8B57; }
+        .word-tile.wrong { background: #FFE3E3; border-color: #FF6B6B; color: #C0392B; animation: shake 0.4s ease; }
+
         /* ---- Confetti ---- */
         .confetti-layer { position: absolute; inset: -20px 0 auto 0; height: 160px; pointer-events: none; overflow: visible; }
         .confetti-piece { position: absolute; top: -20px; animation: fall 1.1s ease-in forwards; }
@@ -910,6 +1349,15 @@ export default function App() {
       )}
       {screen === "shapes" && (
         <ShapeZone stars={stars} addStar={addStar} onHome={goHome} />
+      )}
+      {screen === "trace" && (
+        <TraceZone stars={stars} addStar={addStar} onHome={goHome} />
+      )}
+      {screen === "match" && (
+        <MatchZone stars={stars} addStar={addStar} onHome={goHome} />
+      )}
+      {screen === "opposites" && (
+        <OppositesZone stars={stars} addStar={addStar} onHome={goHome} />
       )}
     </div>
   );
