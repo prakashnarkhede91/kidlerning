@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">learningApp</string>
+    <string name="title_activity_main">learningApp</string>
+    <string name="package_name">com.learn2107.app</string>
+    <string name="custom_url_scheme">com.learn2107.app</string>
+</resources>
