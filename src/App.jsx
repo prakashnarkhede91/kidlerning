@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
-import { Home, Star, ArrowLeft, Volume2, RotateCcw, Sparkles } from "lucide-react";
+import { Home, Star, ArrowLeft, Volume2, RotateCcw, Sparkles, Mic } from "lucide-react";
 
 /* ------------------------------------------------------------------ */
 /* Data                                                                */
@@ -61,6 +61,53 @@ const OPPOSITES = [
   { word: "Open", opposite: "Closed", emoji: "🚪", oppEmoji: "🔒" },
 ];
 
+// Simple CVC words for the drag-and-drop spelling game.
+const SPELL_WORDS = [
+  { word: "CAT", emoji: "🐱" },
+  { word: "DOG", emoji: "🐶" },
+  { word: "SUN", emoji: "☀️" },
+  { word: "HAT", emoji: "🎩" },
+  { word: "CUP", emoji: "☕" },
+  { word: "BUS", emoji: "🚌" },
+  { word: "PIG", emoji: "🐷" },
+  { word: "BAG", emoji: "🎒" },
+  { word: "BED", emoji: "🛏️" },
+  { word: "FAN", emoji: "🌀" },
+  { word: "PEN", emoji: "🖊️" },
+  { word: "CAR", emoji: "🚗" },
+];
+
+// Common ways speech recognizers transcribe a spoken letter name, used to
+// verify what the child said against the letter shown on screen.
+const LETTER_SOUNDS = {
+  A: ["a", "ay", "eh"],
+  B: ["b", "be", "bee"],
+  C: ["c", "see", "sea"],
+  D: ["d", "dee"],
+  E: ["e", "ee"],
+  F: ["f", "eff"],
+  G: ["g", "gee"],
+  H: ["h", "aitch", "h"],
+  I: ["i", "eye", "aye"],
+  J: ["j", "jay"],
+  K: ["k", "kay"],
+  L: ["l", "el", "ell"],
+  M: ["m", "em"],
+  N: ["n", "en"],
+  O: ["o", "oh"],
+  P: ["p", "pee"],
+  Q: ["q", "cue", "queue"],
+  R: ["r", "are", "ar"],
+  S: ["s", "ess"],
+  T: ["t", "tee", "tea"],
+  U: ["u", "you", "yu"],
+  V: ["v", "vee"],
+  W: ["w", "doubleu", "dubya"],
+  X: ["x", "ex"],
+  Y: ["y", "why"],
+  Z: ["z", "zee", "zed"],
+};
+
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
@@ -91,6 +138,62 @@ async function speak(text, opts = {}) {
   } catch (e) {
     /* speech not available, fail silently */
   }
+}
+
+/**
+ * Listens for one spoken utterance and resolves with the recognized text.
+ * - Inside a native Capacitor app: uses the native speech-recognition plugin
+ *   (Android WebView does not implement the Web Speech API for recognition
+ *   either, same underlying limitation as speech synthesis).
+ * - In a regular browser: uses the Web Speech API (Chrome/Edge support it).
+ */
+async function listenForSpeech() {
+  if (typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.()) {
+    const { SpeechRecognition } = await import("@capacitor-community/speech-recognition");
+    const perm = await SpeechRecognition.requestPermissions();
+    if (perm.speechRecognition !== "granted") {
+      throw new Error("Microphone permission denied");
+    }
+    const result = await SpeechRecognition.start({
+      language: "en-US",
+      maxResults: 3,
+      prompt: "Say the letter",
+      partialResults: false,
+      popup: true,
+    });
+    return result?.matches?.[0] || "";
+  }
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) throw new Error("Speech recognition not supported in this browser");
+  return new Promise((resolve, reject) => {
+    const recognition = new SR();
+    recognition.lang = "en-US";
+    recognition.maxAlternatives = 3;
+    recognition.interimResults = false;
+    let done = false;
+    recognition.onresult = (e) => {
+      done = true;
+      resolve(e.results?.[0]?.[0]?.transcript || "");
+    };
+    recognition.onerror = (e) => {
+      if (!done) reject(e.error || new Error("Speech recognition error"));
+    };
+    recognition.onend = () => {
+      if (!done) reject(new Error("No speech detected"));
+    };
+    recognition.start();
+  });
+}
+
+function checkLetterMatch(letter, transcript) {
+  const tokens = (transcript || "")
+    .toLowerCase()
+    .replace(/[^a-z\s]/g, "")
+    .split(/\s+/)
+    .filter(Boolean);
+  const accepted = new Set((LETTER_SOUNDS[letter] || [letter.toLowerCase()]).map((s) => s.toLowerCase()));
+  return tokens.some((t) => accepted.has(t));
 }
 
 function shuffle(arr) {
@@ -281,6 +384,9 @@ function HomeScreen({ stars, onSelect }) {
     { id: "trace", label: "Trace & Write", sub: "Letters & numbers", accent: "#FF8FB1", emoji: "✍️" },
     { id: "match", label: "Memory Match", sub: "Find the pairs", accent: "#35B7C4", emoji: "🃏" },
     { id: "opposites", label: "Opposites", sub: "Words that differ", accent: "#7C9CFF", emoji: "🔄" },
+    { id: "speak", label: "Say It!", sub: "Speak the letter", accent: "#E64980", emoji: "🎤" },
+    { id: "capsmatch", label: "Cap & Small", sub: "Match the letters", accent: "#2EC4B6", emoji: "🔠" },
+    { id: "spell", label: "Spell It", sub: "Drag letters to spell", accent: "#F3722C", emoji: "🧩" },
   ];
   return (
     <div className="home-wrap">
@@ -434,6 +540,397 @@ function AlphabetQuiz({ addStar }) {
       </div>
       <div className="mascot-row">
         <Mascot mood={mood} size={72} />
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Say It! — voice matching game (speak the shown letter aloud)        */
+/* ------------------------------------------------------------------ */
+
+function SpeakZone({ stars, addStar, onHome }) {
+  const [current, setCurrent] = useState(
+    () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]
+  );
+  const [status, setStatus] = useState("idle"); // idle | listening | correct | wrong | error
+  const [heardText, setHeardText] = useState("");
+  const [confetti, setConfetti] = useState(false);
+  const [mood, setMood] = useState("thinking");
+
+  function nextLetter() {
+    setCurrent(ALPHABET[Math.floor(Math.random() * ALPHABET.length)]);
+    setStatus("idle");
+    setHeardText("");
+    setMood("thinking");
+  }
+
+  async function handleMicTap() {
+    if (status === "listening") return;
+    setStatus("listening");
+    setMood("thinking");
+    setHeardText("");
+    try {
+      const transcript = await listenForSpeech();
+      setHeardText(transcript);
+      if (checkLetterMatch(current.letter, transcript)) {
+        setStatus("correct");
+        setMood("excited");
+        setConfetti(true);
+        addStar();
+        speak("Yes! Well done!");
+        setTimeout(() => {
+          setConfetti(false);
+          nextLetter();
+        }, 1600);
+      } else {
+        setStatus("wrong");
+        setMood("sad");
+        speak("Try again!");
+        setTimeout(() => setStatus("idle"), 1300);
+      }
+    } catch (e) {
+      setStatus("error");
+      setMood("sad");
+      setTimeout(() => setStatus("idle"), 1500);
+    }
+  }
+
+  return (
+    <div className="screen">
+      <TopBar title="Say It!" accent="#E64980" stars={stars} onHome={onHome} />
+      <div className="quiz-wrap">
+        <Confetti show={confetti} />
+        <div className="quiz-prompt-card" style={{ "--accent": "#E64980" }}>
+          <span className="speak-letter-big">{current.letter}</span>
+          <span className="quiz-emoji-big">{current.emoji}</span>
+          <button
+            className="hear-btn"
+            style={{ "--accent": "#E64980" }}
+            onClick={() => speak(`${current.letter}. ${current.letter} for ${current.word}`)}
+          >
+            <Volume2 size={20} /> Hear it
+          </button>
+        </div>
+
+        <button
+          className={`mic-btn ${status === "listening" ? "listening" : ""} ${
+            status === "correct" ? "correct" : ""
+          } ${status === "wrong" || status === "error" ? "wrong" : ""}`}
+          onClick={handleMicTap}
+          disabled={status === "listening"}
+          aria-label="Tap to speak"
+        >
+          <Mic size={34} />
+        </button>
+        <p className="mic-label">
+          {status === "idle" && "Tap the mic and say the letter!"}
+          {status === "listening" && "Listening…"}
+          {status === "correct" && `Heard "${heardText}" — great job!`}
+          {status === "wrong" && `Heard "${heardText || "..."}" — try again!`}
+          {status === "error" && "Couldn't hear you — try again!"}
+        </p>
+
+        <div className="mascot-row">
+          <Mascot mood={mood} size={72} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Cap & Small — match capital letters to lowercase letters             */
+/* ------------------------------------------------------------------ */
+
+function buildCapsPairs() {
+  const letters = shuffle(ALPHABET.map((a) => a.letter)).slice(0, 6);
+  const leftCol = shuffle(
+    letters.map((l, i) => ({ id: `L-${l}-${i}`, letter: l, matched: false }))
+  );
+  const rightCol = shuffle(
+    letters.map((l, i) => ({ id: `R-${l}-${i}`, letter: l.toLowerCase(), matched: false }))
+  );
+  return { leftCol, rightCol };
+}
+
+function CapsMatchZone({ stars, addStar, onHome }) {
+  const [pairs, setPairs] = useState(() => buildCapsPairs());
+  const [selLeftId, setSelLeftId] = useState(null);
+  const [selRightId, setSelRightId] = useState(null);
+  const [wrongFlash, setWrongFlash] = useState(false);
+  const [mood, setMood] = useState("happy");
+  const [confetti, setConfetti] = useState(false);
+
+  const allMatched = pairs.leftCol.length > 0 && pairs.leftCol.every((x) => x.matched);
+
+  useEffect(() => {
+    if (!selLeftId || !selRightId) return;
+    const leftItem = pairs.leftCol.find((x) => x.id === selLeftId);
+    const rightItem = pairs.rightCol.find((x) => x.id === selRightId);
+    if (!leftItem || !rightItem) return;
+
+    if (leftItem.letter.toLowerCase() === rightItem.letter.toLowerCase()) {
+      setMood("excited");
+      addStar();
+      speak("Match!");
+      const t = setTimeout(() => {
+        setPairs((p) => ({
+          leftCol: p.leftCol.map((x) => (x.id === selLeftId ? { ...x, matched: true } : x)),
+          rightCol: p.rightCol.map((x) => (x.id === selRightId ? { ...x, matched: true } : x)),
+        }));
+        setSelLeftId(null);
+        setSelRightId(null);
+        setMood("happy");
+      }, 350);
+      return () => clearTimeout(t);
+    } else {
+      setMood("sad");
+      setWrongFlash(true);
+      const t = setTimeout(() => {
+        setSelLeftId(null);
+        setSelRightId(null);
+        setWrongFlash(false);
+        setMood("happy");
+      }, 600);
+      return () => clearTimeout(t);
+    }
+  }, [selLeftId, selRightId, pairs.leftCol, pairs.rightCol, addStar]);
+
+  useEffect(() => {
+    if (allMatched) {
+      setConfetti(true);
+      setMood("excited");
+      speak("Wonderful! You matched them all!");
+      const t = setTimeout(() => {
+        setConfetti(false);
+        setPairs(buildCapsPairs());
+        setMood("happy");
+      }, 1500);
+      return () => clearTimeout(t);
+    }
+    // eslint-disable-next-line
+  }, [allMatched]);
+
+  function selectLeft(item) {
+    if (item.matched || selLeftId) return;
+    setSelLeftId(item.id);
+  }
+  function selectRight(item) {
+    if (item.matched || selRightId) return;
+    setSelRightId(item.id);
+  }
+
+  return (
+    <div className="screen">
+      <TopBar title="Cap &amp; Small" accent="#2EC4B6" stars={stars} onHome={onHome} />
+      <div className="quiz-wrap">
+        <Confetti show={confetti} />
+        <p className="quiz-instruction">Tap a big letter, then its small match!</p>
+        <div className={`caps-columns ${wrongFlash ? "shake" : ""}`}>
+          <div className="caps-col">
+            {pairs.leftCol.map((item) => (
+              <button
+                key={item.id}
+                className={`caps-tile ${selLeftId === item.id ? "selected" : ""} ${
+                  item.matched ? "matched" : ""
+                }`}
+                style={{ "--accent": "#2EC4B6" }}
+                onClick={() => selectLeft(item)}
+              >
+                {item.letter}
+              </button>
+            ))}
+          </div>
+          <div className="caps-col">
+            {pairs.rightCol.map((item) => (
+              <button
+                key={item.id}
+                className={`caps-tile ${selRightId === item.id ? "selected" : ""} ${
+                  item.matched ? "matched" : ""
+                }`}
+                style={{ "--accent": "#2EC4B6" }}
+                onClick={() => selectRight(item)}
+              >
+                {item.letter}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="mascot-row">
+          <Mascot mood={mood} size={72} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Spell It — drag letter tiles into blanks to spell a picture word    */
+/* ------------------------------------------------------------------ */
+
+function buildSpellTray(word) {
+  const letters = word.split("");
+  const pool = ALPHABET.map((a) => a.letter).filter((l) => !letters.includes(l));
+  const distractors = shuffle(pool).slice(0, 3);
+  return shuffle(
+    [...letters, ...distractors].map((l, i) => ({
+      id: `${l}-${i}-${Math.random().toString(36).slice(2, 7)}`,
+      letter: l,
+      used: false,
+    }))
+  );
+}
+
+function SpellZone({ stars, addStar, onHome }) {
+  const [wordObj, setWordObj] = useState(
+    () => SPELL_WORDS[Math.floor(Math.random() * SPELL_WORDS.length)]
+  );
+  const [tray, setTray] = useState(() => buildSpellTray(wordObj.word));
+  const [placed, setPlaced] = useState([]);
+  const [mood, setMood] = useState("thinking");
+  const [confetti, setConfetti] = useState(false);
+  const [shakeSlots, setShakeSlots] = useState(false);
+  const [dragState, setDragState] = useState(null);
+  const dropZoneRef = useRef(null);
+
+  function nextWord() {
+    const next = SPELL_WORDS[Math.floor(Math.random() * SPELL_WORDS.length)];
+    setWordObj(next);
+    setTray(buildSpellTray(next.word));
+    setPlaced([]);
+    setMood("thinking");
+  }
+
+  function attemptPlace(tileId, letter) {
+    const expected = wordObj.word[placed.length];
+    if (letter === expected) {
+      const newPlaced = [...placed, letter];
+      setPlaced(newPlaced);
+      setTray((t) => t.map((tile) => (tile.id === tileId ? { ...tile, used: true } : tile)));
+      speak(letter);
+      if (newPlaced.length === wordObj.word.length) {
+        setMood("excited");
+        setConfetti(true);
+        addStar();
+        setTimeout(() => speak(`Great! You spelled ${wordObj.word}!`), 300);
+        setTimeout(() => {
+          setConfetti(false);
+          nextWord();
+        }, 1700);
+      }
+    } else {
+      setMood("sad");
+      setShakeSlots(true);
+      speak("Try again!");
+      setTimeout(() => setShakeSlots(false), 500);
+    }
+  }
+
+  function startDrag(e, tile) {
+    if (tile.used) return;
+    e.preventDefault();
+    const rect = e.currentTarget.getBoundingClientRect();
+    setDragState({
+      id: tile.id,
+      letter: tile.letter,
+      x: e.clientX,
+      y: e.clientY,
+      offsetX: e.clientX - rect.left,
+      offsetY: e.clientY - rect.top,
+      w: rect.width,
+      h: rect.height,
+    });
+  }
+
+  useEffect(() => {
+    if (!dragState) return;
+    function handleMove(e) {
+      setDragState((d) => (d ? { ...d, x: e.clientX, y: e.clientY } : d));
+    }
+    function handleUp(e) {
+      const zone = dropZoneRef.current;
+      if (zone) {
+        const rect = zone.getBoundingClientRect();
+        if (
+          e.clientX >= rect.left &&
+          e.clientX <= rect.right &&
+          e.clientY >= rect.top &&
+          e.clientY <= rect.bottom
+        ) {
+          attemptPlace(dragState.id, dragState.letter);
+        }
+      }
+      setDragState(null);
+    }
+    window.addEventListener("pointermove", handleMove);
+    window.addEventListener("pointerup", handleUp);
+    return () => {
+      window.removeEventListener("pointermove", handleMove);
+      window.removeEventListener("pointerup", handleUp);
+    };
+    // eslint-disable-next-line
+  }, [dragState]);
+
+  return (
+    <div className="screen">
+      <TopBar title="Spell It" accent="#F3722C" stars={stars} onHome={onHome} />
+      <div className="quiz-wrap">
+        <Confetti show={confetti} />
+        <div className="spell-picture-card" style={{ "--accent": "#F3722C" }}>
+          <span className="spell-picture-emoji">{wordObj.emoji}</span>
+          <button
+            className="hear-btn"
+            style={{ "--accent": "#F3722C" }}
+            onClick={() => speak(wordObj.word)}
+          >
+            <Volume2 size={20} /> Hear the word
+          </button>
+        </div>
+
+        <div ref={dropZoneRef} className={`spell-blanks ${shakeSlots ? "shake" : ""}`}>
+          {wordObj.word.split("").map((_, i) => (
+            <div key={i} className={`spell-blank ${placed[i] ? "filled" : ""}`}>
+              {placed[i] || ""}
+            </div>
+          ))}
+        </div>
+
+        <p className="quiz-instruction">Drag a letter into the blanks!</p>
+
+        <div className="spell-tray">
+          {tray.map((tile) => (
+            <button
+              key={tile.id}
+              className={`spell-tile ${tile.used ? "used" : ""} ${
+                dragState?.id === tile.id ? "dragging-source" : ""
+              }`}
+              style={{ "--accent": "#F3722C" }}
+              onPointerDown={(e) => startDrag(e, tile)}
+              disabled={tile.used}
+            >
+              {tile.letter}
+            </button>
+          ))}
+        </div>
+
+        {dragState && (
+          <div
+            className="drag-ghost"
+            style={{
+              left: dragState.x - dragState.offsetX,
+              top: dragState.y - dragState.offsetY,
+              width: dragState.w,
+              height: dragState.h,
+            }}
+          >
+            {dragState.letter}
+          </div>
+        )}
+
+        <div className="mascot-row">
+          <Mascot mood={mood} size={72} />
+        </div>
       </div>
     </div>
   );
@@ -1033,6 +1530,45 @@ function OppositesZone({ stars, addStar, onHome }) {
 export default function App() {
   const [screen, setScreen] = useState("home");
   const [stars, setStars] = useState(0);
+  const screenRef = useRef(screen);
+
+  useEffect(() => {
+    screenRef.current = screen;
+  }, [screen]);
+
+  // Handle the Android hardware/gesture back button (Capacitor only).
+  // Without this, Android's default behaviour kills the app's WebView
+  // activity immediately, even from inside a game screen.
+  useEffect(() => {
+    let listenerHandle;
+    let cancelled = false;
+
+    async function setupBackButton() {
+      if (typeof window === "undefined" || !window.Capacitor?.isNativePlatform?.()) return;
+      try {
+        const { App: CapacitorApp } = await import("@capacitor/app");
+        if (cancelled) return;
+        listenerHandle = await CapacitorApp.addListener("backButton", () => {
+          if (screenRef.current === "home") {
+            // On the home menu: send the app to background instead of
+            // killing the process, matching normal Android app behaviour.
+            CapacitorApp.minimizeApp?.();
+          } else {
+            // On any game screen: go back to the home menu first.
+            setScreen("home");
+          }
+        });
+      } catch (e) {
+        /* not running under Capacitor, or plugin unavailable — ignore */
+      }
+    }
+
+    setupBackButton();
+    return () => {
+      cancelled = true;
+      listenerHandle?.remove();
+    };
+  }, []);
 
   const addStar = () => setStars((s) => s + 1);
   const goHome = () => setScreen("home");
@@ -1323,6 +1859,142 @@ export default function App() {
         .word-tile.correct { background: #DFF6E6; border-color: #4CAF7D; color: #2E8B57; }
         .word-tile.wrong { background: #FFE3E3; border-color: #FF6B6B; color: #C0392B; animation: shake 0.4s ease; }
 
+        /* ---- Say It! (voice matching) ---- */
+        .speak-letter-big {
+          font-family: 'Fredoka', sans-serif;
+          font-size: 64px;
+          font-weight: 700;
+          color: #E64980;
+          line-height: 1;
+        }
+        .mic-btn {
+          width: 92px;
+          height: 92px;
+          border-radius: 50%;
+          border: none;
+          background: #E64980;
+          color: #fff;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          cursor: pointer;
+          box-shadow: 0 6px 0 #B23361;
+          margin: 8px 0 6px;
+        }
+        .mic-btn:active { transform: translateY(4px); box-shadow: 0 2px 0 #B23361; }
+        .mic-btn:disabled { cursor: not-allowed; }
+        .mic-btn.listening { animation: pulse 0.9s ease-in-out infinite; background: #FF6FA5; }
+        .mic-btn.correct { background: #4CAF7D; box-shadow: 0 6px 0 #2E8B57; }
+        .mic-btn.wrong { background: #FF6B6B; box-shadow: 0 6px 0 #C0392B; animation: shake 0.4s ease; }
+        .mic-label { font-weight: 800; margin: 4px 0 0; min-height: 20px; }
+
+        @keyframes pulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }
+
+        /* ---- Cap & Small ---- */
+        .caps-columns {
+          display: flex;
+          gap: 34px;
+          justify-content: center;
+          margin: 4px 0 6px;
+        }
+        .caps-columns.shake { animation: shake 0.4s ease; }
+        .caps-col { display: flex; flex-direction: column; gap: 10px; }
+        .caps-tile {
+          --accent: #2EC4B6;
+          width: 64px;
+          height: 64px;
+          border-radius: 16px;
+          border: 3px solid #E3DFF5;
+          background: #fff;
+          font-family: 'Fredoka', sans-serif;
+          font-size: 26px;
+          font-weight: 700;
+          color: var(--ink);
+          cursor: pointer;
+        }
+        .caps-tile.selected { border-color: var(--accent); background: #E1F8F6; }
+        .caps-tile.matched { background: #DFF6E6; border-color: #4CAF7D; opacity: 0.6; cursor: default; }
+
+        /* ---- Spell It ---- */
+        .spell-picture-card {
+          --accent: #F3722C;
+          background: #fff;
+          border: 3px solid var(--accent);
+          border-radius: 24px;
+          padding: 18px 26px;
+          margin-bottom: 16px;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+          gap: 10px;
+        }
+        .spell-picture-emoji { font-size: 58px; }
+        .spell-blanks {
+          display: flex;
+          gap: 10px;
+          justify-content: center;
+          margin-bottom: 14px;
+        }
+        .spell-blanks.shake { animation: shake 0.4s ease; }
+        .spell-blank {
+          width: 54px;
+          height: 60px;
+          border-radius: 12px;
+          border: 3px dashed #C9C2E8;
+          background: #F6F3FF;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-family: 'Fredoka', sans-serif;
+          font-size: 26px;
+          font-weight: 700;
+          color: var(--ink);
+        }
+        .spell-blank.filled { border-style: solid; border-color: #4CAF7D; background: #DFF6E6; }
+        .spell-tray {
+          display: flex;
+          gap: 10px;
+          flex-wrap: wrap;
+          justify-content: center;
+          max-width: 360px;
+          margin: 0 auto;
+          touch-action: none;
+        }
+        .spell-tile {
+          --accent: #F3722C;
+          width: 52px;
+          height: 52px;
+          border-radius: 14px;
+          border: 3px solid var(--accent);
+          background: #fff;
+          color: var(--accent);
+          font-family: 'Fredoka', sans-serif;
+          font-size: 22px;
+          font-weight: 700;
+          cursor: grab;
+          touch-action: none;
+        }
+        .spell-tile:active { cursor: grabbing; }
+        .spell-tile.used { visibility: hidden; }
+        .spell-tile.dragging-source { opacity: 0.25; }
+        .drag-ghost {
+          position: fixed;
+          z-index: 1000;
+          pointer-events: none;
+          border-radius: 14px;
+          border: 3px solid #F3722C;
+          background: #FFF3EC;
+          color: #F3722C;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-family: 'Fredoka', sans-serif;
+          font-size: 24px;
+          font-weight: 700;
+          box-shadow: 0 8px 16px rgba(43,34,80,0.25);
+          transform: scale(1.08);
+        }
+
         /* ---- Confetti ---- */
         .confetti-layer { position: absolute; inset: -20px 0 auto 0; height: 160px; pointer-events: none; overflow: visible; }
         .confetti-piece { position: absolute; top: -20px; animation: fall 1.1s ease-in forwards; }
@@ -1358,6 +2030,15 @@ export default function App() {
       )}
       {screen === "opposites" && (
         <OppositesZone stars={stars} addStar={addStar} onHome={goHome} />
+      )}
+      {screen === "speak" && (
+        <SpeakZone stars={stars} addStar={addStar} onHome={goHome} />
+      )}
+      {screen === "capsmatch" && (
+        <CapsMatchZone stars={stars} addStar={addStar} onHome={goHome} />
+      )}
+      {screen === "spell" && (
+        <SpellZone stars={stars} addStar={addStar} onHome={goHome} />
       )}
     </div>
   );
