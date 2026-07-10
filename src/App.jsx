@@ -1,5 +1,9 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { Home, Star, ArrowLeft, Volume2, RotateCcw, Sparkles, Mic } from "lucide-react";
+import { Capacitor } from "@capacitor/core";
+import { SpeechRecognition } from "@capacitor-community/speech-recognition";
+import { TextToSpeech } from "@capacitor-community/text-to-speech";
+import { App as CapacitorApp } from "@capacitor/app";
 
 /* ------------------------------------------------------------------ */
 /* Data                                                                */
@@ -116,8 +120,7 @@ async function speak(text, opts = {}) {
   try {
     // Native app (Capacitor on Android/iOS): the WebView does NOT implement
     // the Web Speech API, so route through the native Text-to-Speech plugin.
-    if (typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.()) {
-      const { TextToSpeech } = await import("@capacitor-community/text-to-speech");
+    if (Capacitor.isNativePlatform()) {
       await TextToSpeech.speak({
         text,
         lang: "en-US",
@@ -148,8 +151,7 @@ async function speak(text, opts = {}) {
  * - In a regular browser: uses the Web Speech API (Chrome/Edge support it).
  */
 async function listenForSpeech() {
-  if (typeof window !== "undefined" && window.Capacitor?.isNativePlatform?.()) {
-    const { SpeechRecognition } = await import("@capacitor-community/speech-recognition");
+  if (Capacitor.isNativePlatform()) {
     const perm = await SpeechRecognition.requestPermissions();
     if (perm.speechRecognition !== "granted") {
       throw new Error("Microphone permission denied");
@@ -157,7 +159,7 @@ async function listenForSpeech() {
     const result = await SpeechRecognition.start({
       language: "en-US",
       maxResults: 3,
-      prompt: "Say the letter",
+      prompt: "Say the letter or word",
       partialResults: false,
       popup: true,
     });
@@ -193,7 +195,20 @@ function checkLetterMatch(letter, transcript) {
     .split(/\s+/)
     .filter(Boolean);
   const accepted = new Set((LETTER_SOUNDS[letter] || [letter.toLowerCase()]).map((s) => s.toLowerCase()));
+  
+  // Also match the word associated with this letter (e.g. "Apple" for "A")
+  const item = ALPHABET.find((a) => a.letter.toUpperCase() === letter.toUpperCase());
+  if (item && item.word) {
+    accepted.add(item.word.toLowerCase());
+  }
+
   return tokens.some((t) => accepted.has(t));
+}
+
+function checkWordMatch(word, transcript) {
+  const target = word.toLowerCase().trim();
+  const text = (transcript || "").toLowerCase().trim();
+  return text.includes(target);
 }
 
 function shuffle(arr) {
@@ -550,6 +565,7 @@ function AlphabetQuiz({ addStar }) {
 /* ------------------------------------------------------------------ */
 
 function SpeakZone({ stars, addStar, onHome }) {
+  const [mode, setMode] = useState("letters"); // letters | words
   const [current, setCurrent] = useState(
     () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]
   );
@@ -573,7 +589,12 @@ function SpeakZone({ stars, addStar, onHome }) {
     try {
       const transcript = await listenForSpeech();
       setHeardText(transcript);
-      if (checkLetterMatch(current.letter, transcript)) {
+      const isMatch =
+        mode === "letters"
+          ? checkLetterMatch(current.letter, transcript)
+          : checkWordMatch(current.word, transcript);
+
+      if (isMatch) {
         setStatus("correct");
         setMood("excited");
         setConfetti(true);
@@ -599,15 +620,52 @@ function SpeakZone({ stars, addStar, onHome }) {
   return (
     <div className="screen">
       <TopBar title="Say It!" accent="#E64980" stars={stars} onHome={onHome} />
+      <div className="mode-toggle">
+        <button
+          className={`toggle-btn ${mode === "letters" ? "active" : ""}`}
+          style={{ "--accent": "#E64980" }}
+          onClick={() => {
+            setMode("letters");
+            nextLetter();
+          }}
+        >
+          Letters
+        </button>
+        <button
+          className={`toggle-btn ${mode === "words" ? "active" : ""}`}
+          style={{ "--accent": "#E64980" }}
+          onClick={() => {
+            setMode("words");
+            nextLetter();
+          }}
+        >
+          Words
+        </button>
+      </div>
       <div className="quiz-wrap">
         <Confetti show={confetti} />
         <div className="quiz-prompt-card" style={{ "--accent": "#E64980" }}>
-          <span className="speak-letter-big">{current.letter}</span>
-          <span className="quiz-emoji-big">{current.emoji}</span>
+          {mode === "letters" ? (
+            <>
+              <span className="speak-letter-big">{current.letter}</span>
+              <span className="quiz-emoji-big">{current.emoji}</span>
+            </>
+          ) : (
+            <>
+              <span className="quiz-emoji-giant">{current.emoji}</span>
+              <span className="speak-word-big">{current.word}</span>
+            </>
+          )}
           <button
             className="hear-btn"
             style={{ "--accent": "#E64980" }}
-            onClick={() => speak(`${current.letter}. ${current.letter} for ${current.word}`)}
+            onClick={() => {
+              if (mode === "letters") {
+                speak(`${current.letter}. ${current.letter} for ${current.word}`);
+              } else {
+                speak(current.word);
+              }
+            }}
           >
             <Volume2 size={20} /> Hear it
           </button>
@@ -622,9 +680,15 @@ function SpeakZone({ stars, addStar, onHome }) {
           aria-label="Tap to speak"
         >
           <Mic size={34} />
+          {status === "listening" && (
+            <>
+              <span className="mic-wave wave-1" />
+              <span className="mic-wave wave-2" />
+            </>
+          )}
         </button>
         <p className="mic-label">
-          {status === "idle" && "Tap the mic and say the letter!"}
+          {status === "idle" && (mode === "letters" ? "Tap the mic and say the letter!" : "Tap the mic and say the word!")}
           {status === "listening" && "Listening…"}
           {status === "correct" && `Heard "${heardText}" — great job!`}
           {status === "wrong" && `Heard "${heardText || "..."}" — try again!`}
@@ -656,46 +720,55 @@ function buildCapsPairs() {
 
 function CapsMatchZone({ stars, addStar, onHome }) {
   const [pairs, setPairs] = useState(() => buildCapsPairs());
-  const [selLeftId, setSelLeftId] = useState(null);
-  const [selRightId, setSelRightId] = useState(null);
+  const [activeDrag, setActiveDrag] = useState(null); // { fromTile, startX, startY, currentX, currentY }
+  const [lineCoords, setLineCoords] = useState([]);
+  const [wrongLine, setWrongLine] = useState(null); // { x1, y1, x2, y2 }
   const [wrongFlash, setWrongFlash] = useState(false);
   const [mood, setMood] = useState("happy");
   const [confetti, setConfetti] = useState(false);
 
+  const containerRef = useRef(null);
+
   const allMatched = pairs.leftCol.length > 0 && pairs.leftCol.every((x) => x.matched);
 
-  useEffect(() => {
-    if (!selLeftId || !selRightId) return;
-    const leftItem = pairs.leftCol.find((x) => x.id === selLeftId);
-    const rightItem = pairs.rightCol.find((x) => x.id === selRightId);
-    if (!leftItem || !rightItem) return;
+  // Calculate coordinates of all matched lines
+  const updateLineCoords = useCallback(() => {
+    if (!containerRef.current) return;
+    const containerRect = containerRef.current.getBoundingClientRect();
+    
+    const coords = [];
+    pairs.leftCol.forEach((leftItem) => {
+      if (leftItem.matched) {
+        const leftEl = document.getElementById(`left-tile-${leftItem.letter}`);
+        const rightItem = pairs.rightCol.find((r) => r.letter.toLowerCase() === leftItem.letter.toLowerCase());
+        if (rightItem) {
+          const rightEl = document.getElementById(rightItem.id);
+          if (leftEl && rightEl) {
+            const leftRect = leftEl.getBoundingClientRect();
+            const rightRect = rightEl.getBoundingClientRect();
+            coords.push({
+              id: `line-${leftItem.letter}`,
+              x1: leftRect.left - containerRect.left + leftRect.width / 2,
+              y1: leftRect.top - containerRect.top + leftRect.height / 2,
+              x2: rightRect.left - containerRect.left + rightRect.width / 2,
+              y2: rightRect.top - containerRect.top + rightRect.height / 2,
+            });
+          }
+        }
+      }
+    });
+    setLineCoords(coords);
+  }, [pairs]);
 
-    if (leftItem.letter.toLowerCase() === rightItem.letter.toLowerCase()) {
-      setMood("excited");
-      addStar();
-      speak("Match!");
-      const t = setTimeout(() => {
-        setPairs((p) => ({
-          leftCol: p.leftCol.map((x) => (x.id === selLeftId ? { ...x, matched: true } : x)),
-          rightCol: p.rightCol.map((x) => (x.id === selRightId ? { ...x, matched: true } : x)),
-        }));
-        setSelLeftId(null);
-        setSelRightId(null);
-        setMood("happy");
-      }, 350);
-      return () => clearTimeout(t);
-    } else {
-      setMood("sad");
-      setWrongFlash(true);
-      const t = setTimeout(() => {
-        setSelLeftId(null);
-        setSelRightId(null);
-        setWrongFlash(false);
-        setMood("happy");
-      }, 600);
-      return () => clearTimeout(t);
-    }
-  }, [selLeftId, selRightId, pairs.leftCol, pairs.rightCol, addStar]);
+  useEffect(() => {
+    // Wait a short tick for layout
+    const t = setTimeout(updateLineCoords, 100);
+    window.addEventListener("resize", updateLineCoords);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener("resize", updateLineCoords);
+    };
+  }, [pairs, updateLineCoords]);
 
   useEffect(() => {
     if (allMatched) {
@@ -706,57 +779,212 @@ function CapsMatchZone({ stars, addStar, onHome }) {
         setConfetti(false);
         setPairs(buildCapsPairs());
         setMood("happy");
-      }, 1500);
+      }, 1800);
       return () => clearTimeout(t);
     }
-    // eslint-disable-next-line
   }, [allMatched]);
 
-  function selectLeft(item) {
-    if (item.matched || selLeftId) return;
-    setSelLeftId(item.id);
-  }
-  function selectRight(item) {
-    if (item.matched || selRightId) return;
-    setSelRightId(item.id);
-  }
+  const handlePointerDown = (e, item) => {
+    if (item.matched || activeDrag || wrongLine) return;
+    e.preventDefault();
+
+    const container = containerRef.current;
+    if (!container) return;
+    const containerRect = container.getBoundingClientRect();
+    const tile = document.getElementById(`left-tile-${item.letter}`);
+    if (!tile) return;
+    const tileRect = tile.getBoundingClientRect();
+
+    const startX = tileRect.left - containerRect.left + tileRect.width / 2;
+    const startY = tileRect.top - containerRect.top + tileRect.height / 2;
+
+    setActiveDrag({
+      fromTile: item,
+      startX,
+      startY,
+      currentX: startX,
+      currentY: startY,
+    });
+
+    try {
+      tile.setPointerCapture(e.pointerId);
+    } catch (err) {}
+  };
+
+  const handlePointerMove = (e) => {
+    if (!activeDrag) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const containerRect = container.getBoundingClientRect();
+
+    const currentX = e.clientX - containerRect.left;
+    const currentY = e.clientY - containerRect.top;
+
+    setActiveDrag((prev) => {
+      if (!prev) return null;
+      return {
+        ...prev,
+        currentX,
+        currentY,
+      };
+    });
+  };
+
+  const handlePointerUp = (e) => {
+    if (!activeDrag) return;
+
+    const tile = document.getElementById(`left-tile-${activeDrag.fromTile.letter}`);
+    if (tile) {
+      try {
+        tile.releasePointerCapture(e.pointerId);
+      } catch (err) {}
+    }
+
+    const container = containerRef.current;
+    if (!container) {
+      setActiveDrag(null);
+      return;
+    }
+    const containerRect = container.getBoundingClientRect();
+
+    // Check what element is under the pointer
+    const elem = document.elementFromPoint(e.clientX, e.clientY);
+    const rightTile = elem?.closest(".caps-right-tile");
+
+    if (rightTile) {
+      const rightId = rightTile.id;
+      const rightItem = pairs.rightCol.find((x) => x.id === rightId);
+
+      if (rightItem && !rightItem.matched) {
+        if (activeDrag.fromTile.letter.toLowerCase() === rightItem.letter.toLowerCase()) {
+          // CORRECT MATCH!
+          setMood("excited");
+          addStar();
+          speak("Match!");
+          setPairs((p) => ({
+            leftCol: p.leftCol.map((x) => (x.id === activeDrag.fromTile.id ? { ...x, matched: true } : x)),
+            rightCol: p.rightCol.map((x) => (x.id === rightItem.id ? { ...x, matched: true } : x)),
+          }));
+          setTimeout(() => setMood("happy"), 500);
+        } else {
+          // WRONG MATCH!
+          const rightRect = rightTile.getBoundingClientRect();
+          const wrongX2 = rightRect.left - containerRect.left + rightRect.width / 2;
+          const wrongY2 = rightRect.top - containerRect.top + rightRect.height / 2;
+          
+          setMood("sad");
+          setWrongLine({
+            x1: activeDrag.startX,
+            y1: activeDrag.startY,
+            x2: wrongX2,
+            y2: wrongY2,
+          });
+          setWrongFlash(true);
+          speak("Try again!");
+          
+          setTimeout(() => {
+            setWrongLine(null);
+            setWrongFlash(false);
+            setMood("happy");
+          }, 600);
+        }
+      }
+    }
+
+    setActiveDrag(null);
+  };
 
   return (
     <div className="screen">
       <TopBar title="Cap &amp; Small" accent="#2EC4B6" stars={stars} onHome={onHome} />
       <div className="quiz-wrap">
         <Confetti show={confetti} />
-        <p className="quiz-instruction">Tap a big letter, then its small match!</p>
-        <div className={`caps-columns ${wrongFlash ? "shake" : ""}`}>
-          <div className="caps-col">
-            {pairs.leftCol.map((item) => (
-              <button
-                key={item.id}
-                className={`caps-tile ${selLeftId === item.id ? "selected" : ""} ${
-                  item.matched ? "matched" : ""
-                }`}
-                style={{ "--accent": "#2EC4B6" }}
-                onClick={() => selectLeft(item)}
-              >
-                {item.letter}
-              </button>
+        <p className="quiz-instruction">Drag a line from the Capital letter to its Small match!</p>
+        
+        <div 
+          className={`caps-match-container ${wrongFlash ? "shake" : ""}`}
+          ref={containerRef}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+        >
+          {/* SVG Overlay for drawing lines */}
+          <svg className="caps-svg-overlay">
+            {/* Render completed matches */}
+            {lineCoords.map((line) => (
+              <line
+                key={line.id}
+                x1={line.x1}
+                y1={line.y1}
+                x2={line.x2}
+                y2={line.y2}
+                stroke="#4CAF7D"
+                strokeWidth="6"
+                strokeLinecap="round"
+                strokeDasharray="4 8"
+                className="matched-line"
+              />
             ))}
-          </div>
-          <div className="caps-col">
-            {pairs.rightCol.map((item) => (
-              <button
-                key={item.id}
-                className={`caps-tile ${selRightId === item.id ? "selected" : ""} ${
-                  item.matched ? "matched" : ""
-                }`}
-                style={{ "--accent": "#2EC4B6" }}
-                onClick={() => selectRight(item)}
-              >
-                {item.letter}
-              </button>
-            ))}
+            
+            {/* Render temporary wrong match */}
+            {wrongLine && (
+              <line
+                x1={wrongLine.x1}
+                y1={wrongLine.y1}
+                x2={wrongLine.x2}
+                y2={wrongLine.y2}
+                stroke="#FF6B6B"
+                strokeWidth="6"
+                strokeLinecap="round"
+                className="wrong-line"
+              />
+            )}
+            
+            {/* Render current dragging line */}
+            {activeDrag && (
+              <line
+                x1={activeDrag.startX}
+                y1={activeDrag.startY}
+                x2={activeDrag.currentX}
+                y2={activeDrag.currentY}
+                stroke="#2EC4B6"
+                strokeWidth="5"
+                strokeLinecap="round"
+              />
+            )}
+          </svg>
+
+          <div className="caps-columns">
+            <div className="caps-col">
+              {pairs.leftCol.map((item) => (
+                <button
+                  key={item.id}
+                  id={`left-tile-${item.letter}`}
+                  className={`caps-tile caps-left-tile ${
+                    activeDrag?.fromTile?.id === item.id ? "selected" : ""
+                  } ${item.matched ? "matched" : ""}`}
+                  style={{ "--accent": "#2EC4B6" }}
+                  onPointerDown={(e) => handlePointerDown(e, item)}
+                >
+                  {item.letter}
+                </button>
+              ))}
+            </div>
+            <div className="caps-col">
+              {pairs.rightCol.map((item) => (
+                <button
+                  key={item.id}
+                  id={item.id}
+                  className={`caps-tile caps-right-tile ${item.matched ? "matched" : ""}`}
+                  style={{ "--accent": "#2EC4B6" }}
+                  data-letter={item.letter}
+                >
+                  {item.letter}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
+
         <div className="mascot-row">
           <Mascot mood={mood} size={72} />
         </div>
@@ -945,6 +1173,7 @@ function NumberZone({ stars, addStar, onHome }) {
   const [feedback, setFeedback] = useState(null);
   const [confetti, setConfetti] = useState(false);
   const [mood, setMood] = useState("thinking");
+  const [countedIndices, setCountedIndices] = useState(new Set());
 
   const newQuestion = useCallback(() => {
     const count = 1 + Math.floor(Math.random() * 10);
@@ -954,7 +1183,8 @@ function NumberZone({ stars, addStar, onHome }) {
     setQuestion({ count, emoji, options });
     setFeedback(null);
     setMood("thinking");
-    setTimeout(() => speak("How many do you see?"), 250);
+    setCountedIndices(new Set());
+    setTimeout(() => speak("How many do you see? Tap them to count!"), 250);
   }, []);
 
   useEffect(() => {
@@ -962,6 +1192,14 @@ function NumberZone({ stars, addStar, onHome }) {
   }, [newQuestion]);
 
   if (!question) return null;
+
+  function handleEmojiTap(index) {
+    if (countedIndices.has(index)) return;
+    const nextSet = new Set(countedIndices);
+    nextSet.add(index);
+    setCountedIndices(nextSet);
+    speak(nextSet.size.toString());
+  }
 
   function handleAnswer(n) {
     if (feedback) return;
@@ -988,13 +1226,25 @@ function NumberZone({ stars, addStar, onHome }) {
       <TopBar title="Count Garden" accent="#4CAF7D" stars={stars} onHome={onHome} />
       <div className="quiz-wrap">
         <Confetti show={confetti} />
-        <p className="quiz-instruction">How many do you see?</p>
+        <p className="quiz-instruction">How many do you see? Tap them to count!</p>
         <div className="count-card" style={{ "--accent": "#4CAF7D" }}>
-          {Array.from({ length: question.count }).map((_, i) => (
-            <span key={i} className="count-emoji">
-              {question.emoji}
-            </span>
-          ))}
+          {Array.from({ length: question.count }).map((_, i) => {
+            const isCounted = countedIndices.has(i);
+            const displayIndex = Array.from(countedIndices).indexOf(i) + 1;
+            return (
+              <button
+                key={i}
+                className={`count-emoji-btn ${isCounted ? "counted" : ""}`}
+                onClick={() => handleEmojiTap(i)}
+                aria-label={`Count item ${i + 1}`}
+              >
+                <span className="count-emoji-graphic">{question.emoji}</span>
+                {isCounted && (
+                  <span className="count-emoji-number">{displayIndex}</span>
+                )}
+              </button>
+            );
+          })}
         </div>
         <div className="options-row">
           {question.options.map((n) => (
@@ -1193,22 +1443,16 @@ function TraceZone({ stars, addStar, onHome }) {
   const [mood, setMood] = useState("thinking");
   const [confetti, setConfetti] = useState(false);
 
-  const drawGuide = useCallback(() => {
+  const clearCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.fillStyle = "#E3DFF5";
-    ctx.font = "bold 190px Fredoka, sans-serif";
-    ctx.textAlign = "center";
-    ctx.textBaseline = "middle";
-    ctx.fillText(items[index], canvas.width / 2, canvas.height / 2 + 14);
-  }, [items, index]);
+  }, []);
 
   useEffect(() => {
-    drawGuide();
-    // eslint-disable-next-line
-  }, [index, mode]);
+    clearCanvas();
+  }, [index, mode, clearCanvas]);
 
   function getPos(e) {
     const canvas = canvasRef.current;
@@ -1295,21 +1539,24 @@ function TraceZone({ stars, addStar, onHome }) {
         >
           <Volume2 size={20} /> Say it: {items[index]}
         </button>
-        <canvas
-          ref={canvasRef}
-          width={280}
-          height={280}
-          className="trace-canvas"
-          onPointerDown={startDraw}
-          onPointerMove={moveDraw}
-          onPointerUp={endDraw}
-          onPointerLeave={endDraw}
-        />
+        <div className="trace-canvas-container">
+          <div className="trace-guide-text">{items[index]}</div>
+          <canvas
+            ref={canvasRef}
+            width={280}
+            height={280}
+            className="trace-canvas"
+            onPointerDown={startDraw}
+            onPointerMove={moveDraw}
+            onPointerUp={endDraw}
+            onPointerLeave={endDraw}
+          />
+        </div>
         <div className="trace-controls">
           <button className="round-btn" onClick={handlePrev} aria-label="Previous letter">
             <ArrowLeft size={20} />
           </button>
-          <button className="round-btn" onClick={drawGuide} aria-label="Clear drawing">
+          <button className="round-btn" onClick={clearCanvas} aria-label="Clear drawing">
             <RotateCcw size={20} />
           </button>
           <button className="done-btn" onClick={handleDone}>
@@ -1544,9 +1791,8 @@ export default function App() {
     let cancelled = false;
 
     async function setupBackButton() {
-      if (typeof window === "undefined" || !window.Capacitor?.isNativePlatform?.()) return;
+      if (!Capacitor.isNativePlatform()) return;
       try {
-        const { App: CapacitorApp } = await import("@capacitor/app");
         if (cancelled) return;
         listenerHandle = await CapacitorApp.addListener("backButton", () => {
           if (screenRef.current === "home") {
@@ -1739,7 +1985,57 @@ export default function App() {
           gap: 8px;
           max-width: 320px;
         }
-        .count-emoji { font-size: 30px; animation: pop 0.35s ease; }
+        .count-emoji-btn {
+          background: transparent;
+          border: none;
+          cursor: pointer;
+          position: relative;
+          padding: 8px;
+          transition: transform 0.2s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+          outline: none;
+          touch-action: manipulation;
+        }
+        .count-emoji-btn:active {
+          transform: scale(0.8);
+        }
+        .count-emoji-btn.counted {
+          transform: scale(1.15);
+        }
+        .count-emoji-graphic {
+          font-size: 34px;
+          display: inline-block;
+          transition: transform 0.3s ease;
+        }
+        .count-emoji-btn.counted .count-emoji-graphic {
+          filter: drop-shadow(0 4px 6px rgba(0,0,0,0.15));
+          animation: pop-bounce 0.4s ease;
+        }
+        .count-emoji-number {
+          position: absolute;
+          bottom: -2px;
+          right: -2px;
+          background: #4CAF7D;
+          color: white;
+          border-radius: 50%;
+          width: 18px;
+          height: 18px;
+          font-size: 11px;
+          font-weight: 800;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          box-shadow: 0 2px 4px rgba(0,0,0,0.15);
+          animation: scale-up 0.25s cubic-bezier(0.175, 0.885, 0.32, 1.275);
+        }
+        @keyframes pop-bounce {
+          0% { transform: scale(1); }
+          50% { transform: scale(1.3) rotate(8deg); }
+          100% { transform: scale(1); }
+        }
+        @keyframes scale-up {
+          from { transform: scale(0); opacity: 0; }
+          to { transform: scale(1); opacity: 1; }
+        }
         .hear-btn {
           --accent: #FF6B6B;
           display: flex;
@@ -1799,14 +2095,43 @@ export default function App() {
 
         /* ---- Trace & Write ---- */
         .trace-wrap { display: flex; flex-direction: column; align-items: center; text-align: center; position: relative; }
-        .trace-canvas {
+        .trace-canvas-container {
+          position: relative;
+          width: 280px;
+          height: 280px;
           background: #fff;
           border: 3px solid #FFD3E6;
           border-radius: 24px;
+          margin-bottom: 14px;
+          overflow: hidden;
+        }
+        .trace-guide-text {
+          position: absolute;
+          top: 0;
+          left: 0;
+          width: 100%;
+          height: 100%;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-family: 'Fredoka', sans-serif;
+          font-size: 190px;
+          font-weight: 700;
+          color: #F1EDFF;
+          pointer-events: none;
+          user-select: none;
+          line-height: 1;
+        }
+        .trace-canvas {
+          position: absolute;
+          top: 0;
+          left: 0;
+          width: 100%;
+          height: 100%;
           touch-action: none;
           cursor: crosshair;
-          margin-bottom: 14px;
-          max-width: 100%;
+          background: transparent;
+          z-index: 10;
         }
         .trace-controls { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; justify-content: center; }
         .done-btn {
@@ -1867,6 +2192,15 @@ export default function App() {
           color: #E64980;
           line-height: 1;
         }
+        .quiz-emoji-giant { font-size: 72px; display: block; margin-bottom: 6px; }
+        .speak-word-big {
+          font-family: 'Fredoka', sans-serif;
+          font-size: 34px;
+          font-weight: 700;
+          color: #E64980;
+          margin-top: -6px;
+          display: block;
+        }
         .mic-btn {
           width: 92px;
           height: 92px;
@@ -1880,6 +2214,7 @@ export default function App() {
           cursor: pointer;
           box-shadow: 0 6px 0 #B23361;
           margin: 8px 0 6px;
+          position: relative;
         }
         .mic-btn:active { transform: translateY(4px); box-shadow: 0 2px 0 #B23361; }
         .mic-btn:disabled { cursor: not-allowed; }
@@ -1887,17 +2222,55 @@ export default function App() {
         .mic-btn.correct { background: #4CAF7D; box-shadow: 0 6px 0 #2E8B57; }
         .mic-btn.wrong { background: #FF6B6B; box-shadow: 0 6px 0 #C0392B; animation: shake 0.4s ease; }
         .mic-label { font-weight: 800; margin: 4px 0 0; min-height: 20px; }
-
+        .mic-wave {
+          position: absolute;
+          top: 0;
+          left: 0;
+          right: 0;
+          bottom: 0;
+          border-radius: 50%;
+          border: 3px solid #E64980;
+          opacity: 0;
+          pointer-events: none;
+          z-index: -1;
+        }
+        .mic-wave.wave-1 {
+          animation: mic-ripple 1.5s cubic-bezier(0.1, 0.8, 0.3, 1) infinite;
+        }
+        .mic-wave.wave-2 {
+          animation: mic-ripple 1.5s cubic-bezier(0.1, 0.8, 0.3, 1) infinite;
+          animation-delay: 0.75s;
+        }
+        @keyframes mic-ripple {
+          0% { transform: scale(1); opacity: 0.8; }
+          100% { transform: scale(1.6); opacity: 0; }
+        }
         @keyframes pulse { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.12); } }
 
         /* ---- Cap & Small ---- */
+        .caps-match-container {
+          position: relative;
+          touch-action: none;
+          user-select: none;
+          width: 100%;
+          padding: 10px 0;
+        }
+        .caps-match-container.shake { animation: shake 0.4s ease; }
+        .caps-svg-overlay {
+          position: absolute;
+          top: 0;
+          left: 0;
+          width: 100%;
+          height: 100%;
+          pointer-events: none;
+          z-index: 5;
+        }
         .caps-columns {
           display: flex;
-          gap: 34px;
+          gap: 76px;
           justify-content: center;
           margin: 4px 0 6px;
         }
-        .caps-columns.shake { animation: shake 0.4s ease; }
         .caps-col { display: flex; flex-direction: column; gap: 10px; }
         .caps-tile {
           --accent: #2EC4B6;
@@ -1911,9 +2284,20 @@ export default function App() {
           font-weight: 700;
           color: var(--ink);
           cursor: pointer;
+          position: relative;
+          z-index: 10;
+          touch-action: none;
         }
         .caps-tile.selected { border-color: var(--accent); background: #E1F8F6; }
-        .caps-tile.matched { background: #DFF6E6; border-color: #4CAF7D; opacity: 0.6; cursor: default; }
+        .caps-tile.matched { background: #DFF6E6; border-color: #4CAF7D; opacity: 0.8; cursor: default; }
+        .matched-line {
+          animation: stroke-dash-offset 25s linear infinite;
+        }
+        @keyframes stroke-dash-offset {
+          to {
+            stroke-dashoffset: -1000;
+          }
+        }
 
         /* ---- Spell It ---- */
         .spell-picture-card {
